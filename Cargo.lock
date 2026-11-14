@@ -767,6 +767,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jetkvm-dc-common"
+version = "0.1.0"
+dependencies = [
+ "cortex-m",
+ "embassy-rp",
+ "embassy-time",
+ "embedded-storage",
+]
+
+[[package]]
 name = "jetkvm-dc-extension"
 version = "0.3.0"
 dependencies = [
@@ -784,6 +794,7 @@ dependencies = [
  "embedded-storage",
  "heapless",
  "ina219",
+ "jetkvm-dc-common",
  "panic-probe",
  "portable-atomic",
  "static_cell",

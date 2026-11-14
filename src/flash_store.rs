@@ -10,15 +10,12 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 
 use crate::config::FLASH_TARGET_OFFSET;
-use crate::direct_flash::DirectFlash;
-
-/// Total flash size of the RP2040 board (2 MiB)
-pub const FLASH_SIZE: u32 = 2 * 1024 * 1024;
 
 /// The flash driver shared between the settings store and the firmware
 /// updater (embassy-boot needs the same NorFlash for its DFU/state
-/// partitions). All erase/program goes through the direct bootrom sequence.
-pub type SharedFlash = Mutex<NoopRawMutex, RefCell<DirectFlash<FLASH_SIZE>>>;
+/// partitions). All erase/program goes through the direct bootrom sequence
+/// (common/src/direct_flash.rs).
+pub type SharedFlash = Mutex<NoopRawMutex, RefCell<common::Flash>>;
 
 const FLASH_PAGE_SIZE: usize = 256;
 const FLASH_SECTOR_SIZE: usize = 4096;

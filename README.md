@@ -89,14 +89,20 @@ produces:
 
 The bootloader (embassy-boot) swaps a verified DFU image into ACTIVE page by
 page with progress tracked in the state sector, so power loss during an
-update is recoverable at any instant. The application confirms itself on its
-first healthy telemetry tick; an update that crashes or hangs before
-confirming is automatically reverted to the previous image.
+update is recoverable at any instant. The new application confirms itself on
+the first recognized UART command it receives - proof that it boots, runs and
+still hears the UART that every later update arrives on. Any reset before
+that (crash, hang caught by the watchdog, power loss) reverts to the previous
+image, so an update sender should send `VERSION` once the device is back.
+
+`package.sh` reads this layout from `bootloader/memory.x` and fails the build
+if `memory.x` disagrees with it.
 
 All flash erase/program (settings, DFU staging, and the bootloader's swap)
-goes through `direct_flash.rs`: direct bootrom calls from a RAM-resident
-routine that feeds the hardware watchdog on every operation, so multi-sector
-erases can never outlast the watchdog regardless of the flash chip's speed.
+goes through `common/src/direct_flash.rs`, shared by the application and the
+bootloader: direct bootrom calls from a RAM-resident routine that feeds the
+hardware watchdog on every operation, so multi-sector erases can never
+outlast the watchdog regardless of the flash chip's speed.
 The combined install image is tail-padded with one 0xFF sector because
 BOOTSEL flashing has proven unreliable in the final pages of an image on
 some units, and `.data` - carrying the RAM-resident flash routines - sits at
@@ -112,10 +118,10 @@ flashing has proven unreliable on some units:
 sudo picotool load -v -x jetkvm-dc-combined.uf2
 ```
 
-Subsequent updates need no physical access: send `jetkvm-dc-extension.bin`
-over the extension's UART with `tools/uart-fw-update.sh` (run on the
-JetKVM; see the script header for usage). The wire protocol is documented in
-`src/fw_update.rs`.
+Subsequent updates need no physical access: the JetKVM app's extension
+dialog sends `jetkvm-dc-extension.bin` over the extension's UART. The manual
+fallback is `tools/uart-fw-update.sh`, run on the JetKVM (see the script
+header for usage). The wire protocol is documented in `src/fw_update.rs`.
 
 See also the [DC Extension OTA Updates documentation](https://jetkvm.com/docs/advanced-usage/ota-updates#dc-extension).
 
@@ -200,14 +206,17 @@ EXTVER;<name>;<version>\n
 
 ```
 src/
-├── main.rs          # Entry point, task orchestration
+├── main.rs          # Entry point, task orchestration, update confirmation
 ├── config.rs        # Configuration constants
-├── direct_flash.rs  # Bootrom-direct flash driver (erase/program, watchdog-fed)
 ├── flash_store.rs   # Persistent storage for power state
 ├── fw_update.rs     # UART firmware-update protocol (writes the DFU partition)
 ├── power_control.rs # GPIO power output control
 ├── uart_handler.rs  # UART command processing
 └── panic_handler.rs # Release-build panic handler (UART report + reset)
+common/              # Shared with the bootloader (workspace member)
+└── src/
+    ├── lib.rs           # Flash size, watchdog timeout, XOSC start-up workaround
+    └── direct_flash.rs  # Bootrom-direct flash driver (erase/program, watchdog-fed)
 bootloader/          # embassy-boot bootloader (separate crate, installed once)
 tools/
 ├── bin2uf2.py        # RP2040 bin -> UF2 converter, used by package.sh

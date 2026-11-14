@@ -6,7 +6,16 @@ rust-version = "1.95"
 license = "MIT"
 description = "JetKVM DC Power Extension Firmware"
 
+# The shared board-support crate is a member so `cargo clippy --workspace` and
+# `cargo fmt --all` cover it. The bootloader is its own workspace (it must be
+# built separately, with its own memory.x).
+[workspace]
+members = ["common"]
+
 [dependencies]
+# Flash driver, watchdog timeout and XOSC start-up shared with the bootloader.
+common = { package = "jetkvm-dc-common", path = "common" }
+
 # Embassy async runtime and HAL
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
 embassy-rp = { version = "0.10", features = ["time-driver", "critical-section-impl", "rp2040", "boot2-none"] }

@@ -23,13 +23,21 @@ jobs:
         with:
           toolchain: stable
           targets: thumbv6m-none-eabi
-          components: clippy, llvm-tools
+          components: clippy, rustfmt, llvm-tools
 
       - name: Install cargo-binutils (rust-objcopy)
         run: cargo install cargo-binutils
 
-      - name: Run clippy (application)
-        run: cargo clippy -- -D warnings
+      - name: Check formatting
+        run: |
+          cargo fmt --all --check
+          cd bootloader && cargo fmt --check
+
+      - name: Run clippy (application + shared crate)
+        run: cargo clippy --workspace -- -D warnings
+
+      - name: Run clippy (application + shared crate, release cfg)
+        run: cargo clippy --workspace --release -- -D warnings
 
       - name: Run clippy (bootloader)
         run: cd bootloader && cargo clippy --release -- -D warnings

@@ -14,10 +14,10 @@ use embassy_rp::i2c::{self, I2c};
 use embassy_rp::peripherals::{I2C0, UART0};
 use embassy_rp::uart::{self, BufferedUart};
 use embassy_time::{Duration, Ticker, Timer, with_timeout};
-use static_cell::StaticCell;
 use ina219::AsyncIna219;
 use ina219::address::Address;
 use ina219::calibration::UnCalibrated;
+use static_cell::StaticCell;
 
 // Debug builds: use defmt-rtt for logging and panic-probe for panic handling
 #[cfg(debug_build)]
@@ -67,14 +67,12 @@ macro_rules! log_error {
 }
 
 mod config;
-mod direct_flash;
 mod flash_store;
 mod fw_update;
 mod power_control;
 mod uart_handler;
 
 use config::*;
-use direct_flash::DirectFlash;
 use flash_store::{FlashStore, PowerState, RestoreMode, SharedFlash};
 use power_control::PowerControl;
 use uart_handler::{Command, UartHandler};
@@ -84,39 +82,38 @@ bind_interrupts!(struct Irqs {
     I2C0_IRQ => embassy_rp::i2c::InterruptHandler<I2C0>;
 });
 
-/// Start the crystal oscillator using the pico-SDK's exact sequence before
-/// embassy's clock init runs.
+/// Confirm this image to the bootloader if it is a freshly swapped-in update,
+/// so the next reset keeps it instead of reverting.
 ///
-/// embassy's `start_xosc` writes FREQ_RANGE and ENABLE to XOSC.CTRL in a single
-/// register write; on this board's crystal that sequence fails to start the
-/// oscillator on a cold power-on, hanging clock init at the PLL lock. The
-/// pico-SDK writes FREQ_RANGE first, then ENABLE separately, which starts it
-/// reliably. Pre-starting here means embassy finds an already-stable crystal.
-/// Re-writing CTRL on a running XOSC has no effect, so this is safe on warm
-/// boots too.
-fn prestart_xosc() {
-    const XOSC_CTRL: *mut u32 = 0x4002_4000 as *mut u32;
-    const XOSC_STATUS: *const u32 = 0x4002_4004 as *const u32;
-    const XOSC_STARTUP: *mut u32 = 0x4002_400c as *mut u32;
-    const FREQ_RANGE_1_15MHZ: u32 = 0xaa0;
-    const ENABLE: u32 = 0xfab << 12;
-    const STABLE: u32 = 1 << 31;
-    // ~128 ms at 12 MHz - 2x the C firmware's 64x multiplier, ample for a slow
-    // crystal. delay = ((12000 * 128) + 128) / 256.
-    const STARTUP_DELAY: u32 = 6000;
-    unsafe {
-        core::ptr::write_volatile(XOSC_CTRL, FREQ_RANGE_1_15MHZ); // freq range first
-        core::ptr::write_volatile(XOSC_STARTUP, STARTUP_DELAY);
-        core::ptr::write_volatile(XOSC_CTRL, FREQ_RANGE_1_15MHZ | ENABLE); // then enable
-        while core::ptr::read_volatile(XOSC_STATUS) & STABLE == 0 {
-            core::hint::spin_loop();
+/// Called on the first recognized UART command: by then the image has booted,
+/// run its main loop and received a command over the UART - the path every
+/// future update arrives on - so a confirmed image can always be updated
+/// again. Until then any reset reverts to the previous image. Only writes the
+/// state sector (an interrupt-masked erase) when a swap actually happened -
+/// marking unconditionally would erase+program it every boot.
+///
+/// Returns whether the image is now confirmed; on a flash error the caller
+/// retries on the next command.
+fn confirm_boot(flash: &'static SharedFlash) -> bool {
+    let config = embassy_boot_rp::FirmwareUpdaterConfig::from_linkerfile_blocking(flash, flash);
+    let mut aligned = embassy_boot_rp::AlignedBuffer([0u8; 1]);
+    let mut updater = embassy_boot_rp::BlockingFirmwareUpdater::new(config, &mut aligned.0);
+    match updater.get_state() {
+        Ok(embassy_boot_rp::State::Swap) => {
+            let ok = updater.mark_booted().is_ok();
+            if ok {
+                log_info!("Update confirmed as booted");
+            }
+            ok
         }
+        Ok(_) => true,
+        Err(_) => false,
     }
 }
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
-    prestart_xosc();
+    common::prestart_xosc();
 
     let p = embassy_rp::init(Default::default());
 
@@ -146,7 +143,7 @@ async fn main(_spawner: Spawner) {
     // loop proves liveness; a hang resets the chip, and an unconfirmed update
     // is then reverted by the bootloader.
     let mut watchdog = embassy_rp::watchdog::Watchdog::new(p.WATCHDOG);
-    watchdog.start(Duration::from_secs(8));
+    watchdog.start(WATCHDOG_TIMEOUT);
 
     // Let the power rails and the INA219 settle before the first I2C access
     // (matches the C firmware's 1 s boot settle). Must come after
@@ -160,7 +157,7 @@ async fn main(_spawner: Spawner) {
     // all erase/program goes through the direct bootrom sequence.
     static FLASH: StaticCell<SharedFlash> = StaticCell::new();
     let flash: &'static SharedFlash = FLASH.init(embassy_sync::blocking_mutex::Mutex::new(
-        core::cell::RefCell::new(DirectFlash),
+        core::cell::RefCell::new(common::Flash::new()),
     ));
     let mut flash_store = FlashStore::new(flash);
 
@@ -265,6 +262,11 @@ async fn main(_spawner: Spawner) {
                         log_info!("Sent version info");
                     }
                     Command::FwUpdate => {
+                        // Confirm before staging: the updater refuses to
+                        // stage over an unconfirmed swap.
+                        if !boot_confirmed {
+                            boot_confirmed = confirm_boot(flash);
+                        }
                         // Blocks the telemetry stream for the duration of the
                         // transfer; on success this resets and the bootloader
                         // installs the update.
@@ -276,27 +278,15 @@ async fn main(_spawner: Spawner) {
                         log_warn!("Unknown command received");
                     }
                 }
+
+                // Confirm after handling the command, so a power switch isn't
+                // delayed by the state-sector erase.
+                if !boot_confirmed && !matches!(cmd, Command::Unknown) {
+                    boot_confirmed = confirm_boot(flash);
+                }
             }
             Either::Second(_) => {
-                watchdog.feed(Duration::from_secs(8));
-
-                // First healthy telemetry tick: confirm this image to the
-                // bootloader so an update is not reverted on the next reset.
-                // Only writes the state sector when a swap actually happened -
-                // marking unconditionally would erase+program it every boot.
-                if !boot_confirmed {
-                    boot_confirmed = true;
-                    let config = embassy_boot_rp::FirmwareUpdaterConfig::from_linkerfile_blocking(
-                        flash, flash,
-                    );
-                    let mut aligned = embassy_boot_rp::AlignedBuffer([0u8; 1]);
-                    let mut updater =
-                        embassy_boot_rp::BlockingFirmwareUpdater::new(config, &mut aligned.0);
-                    if matches!(updater.get_state(), Ok(embassy_boot_rp::State::Swap)) {
-                        let _ = updater.mark_booted();
-                        log_info!("swap confirmed as booted");
-                    }
-                }
+                watchdog.feed(WATCHDOG_TIMEOUT);
 
                 // Read power metrics from INA219 (zeroed if the sensor is
                 // unavailable or a read fails - we still stream a status line).

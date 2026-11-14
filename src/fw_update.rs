@@ -2,12 +2,16 @@
 //!
 //! The JetKVM sends `FW_UPDATE\n`, then streams the new application image
 //! (the raw binary linked at the ACTIVE partition, as produced by
-//! `package.sh`). The image is written to the DFU partition via
-//! embassy-boot's `FirmwareUpdater`, CRC-checked end to end, marked, and the
-//! device resets; the bootloader then performs a power-loss-safe page-by-page
-//! swap into ACTIVE. If the new firmware fails to confirm itself
-//! (`mark_booted`) before the watchdog fires, the bootloader reverts to the
-//! previous image automatically.
+//! `package.sh`). The image is written to the DFU partition, CRC-checked end
+//! to end, marked for embassy-boot, and the device resets; the bootloader then
+//! performs a power-loss-safe page-by-page swap into ACTIVE.
+//!
+//! The new firmware confirms itself to the bootloader (`mark_booted`) on the
+//! first recognized command it receives - proof that it boots, runs and still
+//! hears the UART every later update arrives on. If it resets before that
+//! (crash, hang caught by the watchdog, power loss), the bootloader reverts to
+//! the previous image. So once the device is back, the sender should send
+//! `VERSION`: that confirms the update and reports what is now running.
 //!
 //! Wire protocol (device responses in caps):
 //!
@@ -23,8 +27,14 @@
 //! -> u32 LE CRC-32 (IEEE, reflected - zlib/`python3 -c 'zlib.crc32'`)
 //! <- "CRCOK\n"           (or "ERR:crc\n" / "ERR:verify\n" / "ERR:flash\n")
 //! <- "FLASH\n"           then the device marks the update and resets; the
-//!                         bootloader swaps and the new firmware boots
+//!                         bootloader swaps (UART silent meanwhile - up to tens
+//!                         of seconds) and the new firmware boots
+//! -> "VERSION\n"         repeated until answered
+//! <- "EXTVER;<name>;<version>\n"   the new firmware is now confirmed
 //! ```
+//!
+//! Any silence longer than 3 s from the sender aborts the transfer with
+//! "ERR:timeout\n".
 //!
 //! Safety properties:
 //! - The live image is untouched by this code entirely; the swap is the
@@ -33,25 +43,35 @@
 //!   nothing: the update is only marked after full verification.
 
 use embassy_boot_rp::{AlignedBuffer, BlockingFirmwareState, FirmwareUpdaterConfig, State};
+use embassy_rp::watchdog::Watchdog;
 use embassy_time::{Duration, with_timeout};
-use embedded_storage::nor_flash::NorFlash;
+use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 
+use crate::config::WATCHDOG_TIMEOUT;
 use crate::flash_store::SharedFlash;
 use crate::uart_handler::UartHandler;
 
-/// Maximum accepted image size: the ACTIVE partition (see memory.x).
-const MAX_IMAGE_SIZE: u32 = 256 * 1024;
-
-/// DFU partition flash offset (see memory.x) - used for CRC read-back.
-const DFU_OFFSET: u32 = 0x10_0000;
-
+/// Transfer chunk size: part of the wire protocol (the JetKVM's sender uses
+/// the same), and one flash sector, so each chunk erases at most one more.
 const CHUNK_SIZE: usize = 4096;
-const SECTOR_SIZE: usize = 4096;
+const SECTOR_SIZE: usize = <common::Flash as NorFlash>::ERASE_SIZE;
 
 /// Abort the transfer if the sender goes quiet: without this a stalled or
 /// killed sender leaves the firmware consuming every future UART byte as
 /// "chunk data", bricking the command interface until enough bytes drain.
 const RX_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Largest image the update accepts: the ACTIVE partition it is swapped into,
+/// from the linker symbols in memory.x.
+fn max_image_size() -> usize {
+    unsafe extern "C" {
+        static __bootloader_active_start: u32;
+        static __bootloader_active_end: u32;
+    }
+    let start = &raw const __bootloader_active_start as usize;
+    let end = &raw const __bootloader_active_end as usize;
+    end - start
+}
 
 /// CRC-32 (IEEE 802.3, reflected, init/xorout 0xFFFFFFFF) - matches zlib.
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
@@ -65,23 +85,28 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+/// Fill `buf` from the UART within [`RX_TIMEOUT`], reporting "ERR:timeout"
+/// to the sender if it goes quiet. Returns whether `buf` was filled.
+async fn recv(uart: &mut UartHandler, buf: &mut [u8]) -> bool {
+    if with_timeout(RX_TIMEOUT, uart.read_exact(buf)).await.is_ok() {
+        return true;
+    }
+    uart.write_bytes(b"ERR:timeout\n").await;
+    false
+}
+
 /// Run one update transaction. Returns on error or abort; on success the
 /// device resets and the bootloader installs the update.
-pub async fn run(
-    uart: &mut UartHandler,
-    flash: &'static SharedFlash,
-    watchdog: &mut embassy_rp::watchdog::Watchdog,
-) {
+pub async fn run(uart: &mut UartHandler, flash: &'static SharedFlash, watchdog: &mut Watchdog) {
     uart.write_bytes(b"OK\n").await;
 
     // Image length
     let mut word = [0u8; 4];
-    if with_timeout(RX_TIMEOUT, uart.read_exact(&mut word)).await.is_err() {
-        uart.write_bytes(b"ERR:timeout\n").await;
+    if !recv(uart, &mut word).await {
         return;
     }
-    let len = u32::from_le_bytes(word);
-    if len == 0 || len > MAX_IMAGE_SIZE {
+    let len = u32::from_le_bytes(word) as usize;
+    if len == 0 || len > max_image_size() {
         uart.write_bytes(b"ERR:size\n").await;
         return;
     }
@@ -113,18 +138,14 @@ pub async fn run(
     let mut crc = 0xFFFF_FFFFu32;
     let mut offset = 0usize;
     let mut erased_to = 0usize;
-    while offset < len as usize {
-        let n = CHUNK_SIZE.min(len as usize - offset);
-        if with_timeout(RX_TIMEOUT, uart.read_exact(&mut chunk.0[..n]))
-            .await
-            .is_err()
-        {
-            uart.write_bytes(b"ERR:timeout\n").await;
+    while offset < len {
+        let n = CHUNK_SIZE.min(len - offset);
+        if !recv(uart, &mut chunk.0[..n]).await {
             return;
         }
         crc = crc32_update(crc, &chunk.0[..n]);
 
-        watchdog.feed(Duration::from_secs(8));
+        watchdog.feed(WATCHDOG_TIMEOUT);
         while erased_to < offset + n {
             if dfu
                 .erase(erased_to as u32, (erased_to + SECTOR_SIZE) as u32)
@@ -146,8 +167,7 @@ pub async fn run(
     let received_crc = !crc;
 
     // Sender's CRC over the image
-    if with_timeout(RX_TIMEOUT, uart.read_exact(&mut word)).await.is_err() {
-        uart.write_bytes(b"ERR:timeout\n").await;
+    if !recv(uart, &mut word).await {
         return;
     }
     let expected_crc = u32::from_le_bytes(word);
@@ -156,22 +176,27 @@ pub async fn run(
         return;
     }
 
-    // Verify what actually landed in the DFU partition (XIP read-back).
-    watchdog.feed(Duration::from_secs(8));
-    let staged = unsafe {
-        core::slice::from_raw_parts(
-            (embassy_rp::flash::FLASH_BASE as u32 + DFU_OFFSET) as *const u8,
-            len as usize,
-        )
-    };
-    let staged_crc = !crc32_update(0xFFFF_FFFF, staged);
-    if staged_crc != expected_crc {
+    // Verify what actually landed in the DFU partition, reading it back
+    // through the same partition it was written with.
+    watchdog.feed(WATCHDOG_TIMEOUT);
+    let mut staged_crc = 0xFFFF_FFFFu32;
+    let mut offset = 0usize;
+    while offset < len {
+        let n = CHUNK_SIZE.min(len - offset);
+        if dfu.read(offset as u32, &mut chunk.0[..n]).is_err() {
+            uart.write_bytes(b"ERR:flash\n").await;
+            return;
+        }
+        staged_crc = crc32_update(staged_crc, &chunk.0[..n]);
+        offset += n;
+    }
+    if !staged_crc != expected_crc {
         uart.write_bytes(b"ERR:verify\n").await;
         return;
     }
 
     // Mark the update for the bootloader and reset into it.
-    watchdog.feed(Duration::from_secs(8));
+    watchdog.feed(WATCHDOG_TIMEOUT);
     if state.mark_updated().is_err() {
         uart.write_bytes(b"ERR:flash\n").await;
         return;

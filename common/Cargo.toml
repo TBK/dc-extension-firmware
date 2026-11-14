@@ -1,0 +1,14 @@
+[package]
+name = "jetkvm-dc-common"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Board support shared by the JetKVM DC extension application and bootloader"
+publish = false
+
+[dependencies]
+embassy-rp = { version = "0.10", features = ["rp2040"] }
+embassy-time = "0.5"
+embedded-storage = "0.3"
+cortex-m = "0.7"

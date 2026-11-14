@@ -587,6 +587,15 @@ dependencies = [
  "embassy-boot-rp",
  "embassy-rp",
  "embassy-sync",
+ "jetkvm-dc-common",
+]
+
+[[package]]
+name = "jetkvm-dc-common"
+version = "0.1.0"
+dependencies = [
+ "cortex-m",
+ "embassy-rp",
  "embassy-time",
  "embedded-storage",
 ]

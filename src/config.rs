@@ -8,6 +8,10 @@ pub const BAUD_RATE: u32 = 115_200;
 // shunt in main.rs, so no calibration constants are needed.
 pub const INA219_ADDR: u8 = 0x40;
 
+// Watchdog: armed by the bootloader, taken over and fed by the main loop.
+// Shared with the bootloader and the flash driver, which feeds it too.
+pub use common::WATCHDOG_TIMEOUT;
+
 // Flash configuration
 pub const FLASH_TARGET_OFFSET: u32 = 512 * 1024;
 
