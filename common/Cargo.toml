@@ -2,7 +2,7 @@
 name = "jetkvm-dc-common"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT"
 description = "Board support shared by the JetKVM DC extension application and bootloader"
 publish = false

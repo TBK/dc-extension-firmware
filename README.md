@@ -27,7 +27,7 @@ The firmware is written in Async I/O Rust using the [Embassy](https://embassy.de
 
 ## Requirements
 
-- Rust stable (v1.95+, edition 2024)
+- Rust stable (v1.100+, edition 2024)
 - `thumbv6m-none-eabi` target
 - `cargo-binutils` (provides `rust-objcopy`) and Python 3 for UF2 generation
 - `probe-rs` for flashing via debug probe (optional)
